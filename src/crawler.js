@@ -268,7 +268,7 @@ async function addUrls(env, scan, urls, { inSitemap, depth, from }, si) {
     for (const u of fresh) {
       let state = 'pending', reason = null;
       const unsafe = unsafeReason(u);
-      if (unsafe) { state = 'skipped'; reason = 'unsafe'; }
+      if (unsafe) { state = 'skipped'; reason = unsafe; }
       else if (!robotsAllowed(robots, UA_TOKEN, u)) { state = 'skipped'; reason = 'robots'; }
       else if (room <= 0) { si.overLimit = (si.overLimit || 0) + 1; continue; }
       else room--;

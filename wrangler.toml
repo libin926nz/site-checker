@@ -9,9 +9,9 @@ PUBLIC_URL = "https://site-checker.libin926nz.workers.dev"
 OWN_SITES = "xihamontessori.com,westshorefurniture.com,xihakidz.com,xiairworld.com,millionpack.com,winningkidz.com,westshoregroups.com,kidmontessori.com,childcarefurniture.co.nz,childcarefurniture.au"
 # 每一步处理多少个（免费套餐每次运行最多 50 个外部请求，所以批量小一点）
 PAGES_PER_BATCH = "3"
-EXT_PER_BATCH = "5"
+EXT_PER_BATCH = "6"
 EXTERNAL_CAP = "300"
-MAX_RUNNING = "2"
+MAX_RUNNING = "1"
 
 [[d1_databases]]
 binding = "DB"

@@ -193,7 +193,7 @@ function basicChecks(si) {
 }
 
 export function pagesPage(s, rows) {
-  const st = r => r.state === 'skipped' ? `<span class="muted">没检查（${r.skip_reason === 'robots' ? 'robots 屏蔽' : '可能改变网站数据的链接'}）</span>` :
+  const st = r => r.state === 'skipped' ? `<span class="muted">没检查（${{ robots: 'robots 屏蔽', system: 'Cloudflare 系统地址' }[r.skip_reason] || '可能改变网站数据的链接'}）</span>` :
     r.status === 0 ? `<span class="bad">打不开</span>` : `<span class="${r.status >= 400 ? 'bad' : r.status >= 300 || r.redirects ? 'warn' : 'ok'}">${r.status ?? ''}${r.redirects ? ` · 跳 ${r.redirects} 次` : ''}</span>`;
   return layout(`${s.host} 全部网址`, `<h1>${esc(s.host)} 全部站内网址</h1><p><a href="/scan/${s.id}">← 返回报告</a> · <a href="/scan/${s.id}/pages.csv">下载 CSV</a></p>
 <table><tr><th>网址</th><th>状态</th><th>标题</th><th class="num">响应</th><th>sitemap</th></tr>${rows.map(r => `<tr><td class="url small"><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.url)}</a>${r.redirects ? `<br><span class="muted">→ ${esc(r.final_url)}</span>` : ''}</td>

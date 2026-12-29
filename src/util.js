@@ -63,6 +63,7 @@ const UNSAFE = [
   /[?&](s|share|print|orderby|filter_[a-z_]+)=/i,
 ];
 export function unsafeReason(url) {
+  if (/\/cdn-cgi\//i.test(url)) return 'system';   // Cloudflare 系统地址（如邮箱保护），不是真页面
   return UNSAFE.some(re => re.test(url)) ? 'unsafe' : null;
 }
 
