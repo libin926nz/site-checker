@@ -161,7 +161,9 @@ async function doInit(env, scan) {
   if (si.robots.blocksUs) {
     await saveInfo(env, scan.id, si).run();
     await env.DB.prepare(`UPDATE scans SET status='failed', phase='done', error=?, finished_at=?, updated_at=? WHERE id=?`)
-      .bind('这个网站的 robots.txt 不允许检测工具抓取，按规则没有继续。', now(), now(), scan.id).run();
+      .bind(si.robots.blocksGoogle
+        ? 'robots.txt 禁止所有搜索引擎（包括 Google）抓取整个网站，所以检测工具按规则没有继续。这通常意味着网站不会被 Google 收录，请确认是不是有意的（WordPress 的“建议搜索引擎不索引本站点”选项会造成这种情况）。'
+        : '这个网站的 robots.txt 不允许检测工具抓取，按规则没有继续。', now(), now(), scan.id).run();
     return null;
   }
 
