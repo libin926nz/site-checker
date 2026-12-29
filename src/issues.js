@@ -119,7 +119,9 @@ export async function finalizeScan(env, scan) {
   // ---- 页面内容 ----
   const titles = new Map(), descs = new Map();
   for (const r of html) {
-    const indexable = !r.noindex && r.status >= 200 && r.status < 300;
+    // canonical 指向别的网址的页面（如带参数的变体）不算独立页面，不参与“重复”判断
+    const selfCanonical = !r.canonical || r.canonical === r.url || r.canonical.replace(/\/$/, '') === r.url.replace(/\/$/, '');
+    const indexable = !r.noindex && r.status >= 200 && r.status < 300 && selfCanonical;
     if (r.soft404) add('soft404_page', r.url, r.title ? `标题：${r.title}` : null);
     if (!r.title) add('title_missing', r.url);
     else {
@@ -155,7 +157,7 @@ export async function finalizeScan(env, scan) {
     if (r.http_links) add('http_internal_links', r.url, `${r.http_links} 个`);
     if (r.img_no_alt) add('img_alt', r.url, `${r.img_no_alt}/${r.img_total} 张图片没有 alt`);
     if (r.ms > SLOW_MS) add('slow', r.url, `${(r.ms / 1000).toFixed(1)} 秒`);
-    if (sm.found?.length && indexable && !r.in_sitemap && (!r.canonical || r.canonical === r.url) && !r.soft404) add('not_in_sitemap', r.url);
+    if (sm.found?.length && indexable && !r.in_sitemap && !r.soft404) add('not_in_sitemap', r.url);
   }
   for (const [, list] of titles) if (list.length > 1) for (const r of list) add('title_duplicate', r.url, `“${r.title}”，共 ${list.length} 个页面`);
   for (const [, list] of descs) if (list.length > 1) for (const r of list) add('desc_duplicate', r.url, `共 ${list.length} 个页面用同一段描述`);
