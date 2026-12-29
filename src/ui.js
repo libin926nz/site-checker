@@ -145,7 +145,7 @@ export function reportPage(s, issues, extra) {
   const stats = [
     ['检查的站内网址', m.pages], ['正常（200）', m.ok200], ['会跳转', m.redirects], ['4xx（含 404）', m.err4xx, m.err4xx ? 'bad' : ''],
     ['5xx / 打不开', (m.err5xx || 0) + (m.failed || 0), (m.err5xx + m.failed) ? 'bad' : ''], ['检查的外部链接', m.externalChecked], ['外部死链', m.externalDead, m.externalDead ? 'warn' : ''],
-    ['“#”空按钮', m.deadButtons, m.deadButtons ? 'warn' : ''], ['平均响应', m.avgMs != null ? (m.avgMs / 1000).toFixed(1) + ' 秒' : '—'],
+    ['“#”空按钮', m.deadButtons, m.deadButtons ? 'warn' : ''], ...(m.rateLimitHits ? [['被限流（429）次数', m.rateLimitHits, 'warn']] : []), ['平均响应', m.avgMs != null ? (m.avgMs / 1000).toFixed(1) + ' 秒' : '—'],
   ].map(([k, v, c]) => `<div class="stat"><b class="${c || ''}">${v ?? '—'}</b><span>${k}</span></div>`).join('');
   const sevStats = ['critical', 'warning', 'notice'].map(k => `<div class="stat"><b style="color:${SEVERITY[k].color}">${m[k] ?? 0}</b><span>${SEVERITY[k].name}问题</span></div>`).join('');
 

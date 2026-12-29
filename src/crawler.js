@@ -317,13 +317,23 @@ async function doCrawl(env, scan, n) {
     return { delay: 0 };
   }
 
-  for (const it of items) {
-    if (it.attempts > 3) {
+  let backoff = false;
+  const one = async it => {
+    if (backoff) { await env.DB.prepare(`UPDATE urls SET state='pending', attempts=attempts-1 WHERE id=?`).bind(it.id).run(); return; }
+    if (it.attempts > 4) {
       await env.DB.prepare(`UPDATE urls SET state='done', status=0, error=? WHERE id=?`).bind('多次处理都没完成（页面可能太大或太慢）', it.id).run();
-      continue;
+      return;
     }
     const isAsset = ASSET_RE.test(new URL(it.url).pathname);
     const r = await fetchFollow(it.url, env);
+    // 网站限流：放回队列，稍后再试；连续多次被限流才记为 429
+    if (r.status === 429 && it.attempts < 4) {
+      try { r.res?.body?.cancel(); } catch {}
+      backoff = true;
+      si.rateLimited = (si.rateLimited || 0) + 1;
+      await env.DB.prepare(`UPDATE urls SET state='pending' WHERE id=?`).bind(it.id).run();
+      return;
+    }
     const upd = {
       status: r.status, final_url: r.finalUrl, redirects: r.chain.length,
       chain: r.chain.length ? JSON.stringify([...r.chain, { url: r.finalUrl, status: r.status }]) : null,
@@ -358,7 +368,10 @@ async function doCrawl(env, scan, n) {
       await addUrls(env, scan, internal, { inSitemap: false, depth: it.depth + 1, from: it.url }, si);
       await addExternal(env, scan, external, it.url);
     }
-  }
+  };
+  // 同一网站同时最多 2 个请求
+  const queue = [...items];
+  await Promise.all([0, 1].map(async () => { while (queue.length) await one(queue.shift()); }));
 
   const c = await env.DB.prepare(
     `SELECT SUM(CASE WHEN state!='skipped' THEN 1 ELSE 0 END) found, SUM(CASE WHEN state='done' THEN 1 ELSE 0 END) done
@@ -367,7 +380,7 @@ async function doCrawl(env, scan, n) {
     env.DB.prepare(`UPDATE scans SET pages_found=?, pages_done=? WHERE id=?`).bind(c.found || 0, c.done || 0, scan.id),
     saveInfo(env, scan.id, si),
   ]);
-  return { delay: 0 };
+  return { delay: backoff ? 30 : 0 };
 }
 
 // ---------- 第 4 步：查外部链接 ----------

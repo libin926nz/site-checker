@@ -9,6 +9,7 @@ export const SEVERITY = {
 
 // code -> [严重程度, 标题, 为什么重要 / 怎么改]
 export const CATALOG = {
+  rate_limited:        ['warning', '网站限流（429），这些页面没能检查', '检测时网站返回 429“请求太多”，工具等待重试后仍被拒绝，这些页面的结果不完整。通常是服务器或安全插件限制访问频率；要确认它不会限制 Googlebot。'],
   site_blocked:        ['critical', '网站拦截了检测工具', '大部分页面返回 403/429，检测结果不完整。可能是防火墙或安全插件在拦截机器人，也要确认它没有误拦 Google。'],
   soft404_site:        ['critical', '不存在的网址没有返回 404', '随便输一个不存在的网址，网站却返回 200 或跳到首页。Google 会把这类页面当成重复内容（软 404），浪费抓取额度。应让不存在的网址返回 404 状态码。'],
   robots_blocks_google:['critical', 'robots.txt 禁止 Google 抓取全站', 'robots.txt 里对 Googlebot（或所有机器人）写了 Disallow: /，整个网站都不会被收录。'],
@@ -75,7 +76,7 @@ export async function finalizeScan(env, scan) {
   const redirectTargets = []; // 会跳转一次的站内网址，要看有没有页面链接它
 
   // ---- 站点级 ----
-  const blocked = pages.filter(r => r.status === 403 || r.status === 429).length;
+  const blocked = pages.filter(r => r.status === 403).length;
   if (pages.length >= 5 && blocked / pages.length > 0.5) add('site_blocked', si.base, `${blocked}/${pages.length} 个页面被拒绝`);
   const p = si.probe404 || {};
   if (p.status >= 200 && p.status < 300) {
@@ -102,6 +103,7 @@ export async function finalizeScan(env, scan) {
   // ---- 站内网址 ----
   for (const r of pages) {
     if (r.error && /死循环|跳转超过/.test(r.error)) { needSources.push([add('redirect_loop', r.url, r.error) , r.url]); continue; }
+    if (r.status === 429) { add('rate_limited', r.url, '多次重试仍返回 429'); continue; }
     if (r.status === 0) { needSources.push([add('internal_unreachable', r.url, r.error), r.url]); }
     else if (r.status >= 500) needSources.push([add('internal_5xx', r.url, `状态码 ${r.status}`), r.url]);
     else if (r.status >= 400) needSources.push([add('internal_4xx', r.url, `状态码 ${r.status}` + (r.in_sitemap ? '（也在 sitemap 里）' : '')), r.url]);
@@ -214,7 +216,8 @@ export async function finalizeScan(env, scan) {
     pages: pages.length, htmlPages: html.length,
     ok200: pages.filter(r => r.status >= 200 && r.status < 300 && !r.redirects).length,
     redirects: pages.filter(r => r.redirects).length,
-    err4xx: pages.filter(r => r.status >= 400 && r.status < 500).length,
+    err4xx: pages.filter(r => r.status >= 400 && r.status < 500 && r.status !== 429).length,
+    rateLimited: pages.filter(r => r.status === 429).length, rateLimitHits: si.rateLimited || 0,
     err5xx: pages.filter(r => r.status >= 500).length,
     failed: pages.filter(r => r.status === 0).length,
     externalChecked: ext.length, externalDead: codes.external_dead || 0,
