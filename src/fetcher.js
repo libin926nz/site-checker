@@ -49,6 +49,14 @@ export async function fetchFollow(url, env, { method = 'GET', accept } = {}) {
   return { status: 310, finalUrl: cur, chain, ms: Date.now() - t0, error: `跳转超过 ${MAX_HOPS} 次`, loop: true };
 }
 
+const NAMED = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ndash: '–', mdash: '—', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', hellip: '…', copy: '©', reg: '®', trade: '™', middot: '·', raquo: '»', laquo: '«' };
+export function decodeEntities(s) {
+  return String(s ?? '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+    if (e[0] === '#') { const n = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); try { return String.fromCodePoint(n); } catch { return m; } }
+    return NAMED[e.toLowerCase()] ?? m;
+  });
+}
+
 const SOFT404_RE = /(\b404\b|page not found|not be found|doesn['’]t exist|does not exist|nothing (was )?found|页面不存在|找不到页面|未找到)/i;
 
 // 用 HTMLRewriter 一边下载一边提取信息，CPU 占用小
@@ -130,9 +138,10 @@ export async function parseHtml(res, pageUrl, host) {
     if (total > 3_000_000) { try { await reader.cancel(); } catch {} break; }
   }
 
-  d.title = d.title.replace(/\s+/g, ' ').trim();
-  d.h1 = h1Text.replace(/\s+/g, ' ').trim();
-  if (d.description != null) d.description = d.description.replace(/\s+/g, ' ').trim();
+  d.title = decodeEntities(d.title).replace(/\s+/g, ' ').trim();
+  d.h1 = decodeEntities(h1Text).replace(/\s+/g, ' ').trim();
+  if (d.description != null) d.description = decodeEntities(d.description).replace(/\s+/g, ' ').trim();
+  d.deadSamples = d.deadSamples.map(x => decodeEntities(x));
   d.noindex = /\bnoindex\b|\bnone\b/.test(d.robotsMeta);
   d.soft404 = SOFT404_RE.test(d.title) || SOFT404_RE.test(d.h1);
   d.bytes = total;
