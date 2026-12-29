@@ -61,7 +61,7 @@ function scanForm(ownSites) {
 <input type="text" name="url" placeholder="输入网址，例如 childcarefurniture.co.nz" style="flex:1;min-width:260px" required>
 <select name="max"><option value="100">最多 100 个网址</option><option value="300">最多 300 个网址</option><option value="500" selected>最多 500 个网址</option><option value="1000">最多 1000 个网址</option></select>
 <button>开始检测</button></form>
-<p class="small muted">工具会从首页和 sitemap 出发，爬遍同一域名下的页面（遵守 robots.txt，不提交任何表单），检查状态码、死链、404、跳转、标题和描述、H1、canonical、noindex、sitemap、“#”按钮等。500 个网址大约需要 10～20 分钟，可以关掉页面稍后再看。</p>
+<p class="small muted">工具会从首页和 sitemap 出发，爬遍同一域名下的页面（遵守 robots.txt，不提交任何表单），检查状态码、死链、404、跳转、标题和描述、H1、canonical、noindex、sitemap、“#”按钮等。公司自己的网站不限数量，会检查全部页面和全部语言版本；其他网站按上面选的数量。500 个网址大约 10 分钟，可以关掉页面稍后再看。</p>
 ${ownSites.length ? `<form method="post" action="/scan-all" onsubmit="return confirm('把 ${ownSites.length} 个公司网站全部重新检测一遍？会逐个排队进行。')"><button class="secondary">全部公司网站重新检测</button></form>` : ''}
 </div>`;
 }

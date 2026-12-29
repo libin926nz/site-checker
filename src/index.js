@@ -5,6 +5,7 @@ import { CATALOG, SEVERITY } from './issues.js';
 import { layout, loginPage, botPage, overviewPage, scansPage, progressPage, reportPage, pagesPage } from './ui.js';
 
 const COOKIE = 'sc_auth';
+const OWN_MAX = 100000;
 const token = env => sha256(`site-checker:${env.DASHBOARD_PASSWORD}`);
 function readCookie(req, name) {
   const m = (req.headers.get('cookie') ?? '').match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
@@ -70,12 +71,14 @@ async function route(req, env, ctx) {
     const u = parseStartUrl(form.get('url'), env.ALLOW_LOCAL === '1');
     if (!u) return layout('网址不对', `<div class="card"><p class="bad">网址格式不对：${esc(form.get('url'))}</p><p><a href="/">返回</a></p></div>`);
     if (/\.workers\.dev$/i.test(u.hostname) && u.hostname === url.hostname) return layout('不能检测自己', `<div class="card"><p>不能检测本工具自己。<a href="/">返回</a></p></div>`);
-    const max = Math.min(Math.max(Number(form.get('max')) || 500, 20), 2000);
+    // 公司自己的网站不限页面数量（全部页面、全部语言版本）
+    const own = ownSites(env).some(h => h.replace(/^www\./, '') === u.hostname.replace(/^www\./, ''));
+    const max = own ? OWN_MAX : Math.min(Math.max(Number(form.get('max')) || 500, 20), 2000);
     const id = await createScan(env, u, max);
     return redirect(`/scan/${id}`);
   }
   if (path === '/scan-all' && req.method === 'POST') {
-    for (const h of ownSites(env)) await createScan(env, parseStartUrl(h), 500);
+    for (const h of ownSites(env)) await createScan(env, parseStartUrl(h), OWN_MAX);
     return redirect('/');
   }
 

@@ -8,6 +8,7 @@ const cfg = env => ({
   pages: Number(env.PAGES_PER_BATCH || 3),
   ext: Number(env.EXT_PER_BATCH || 5),
   extCap: Number(env.EXTERNAL_CAP || 300),
+  ownExtCap: 1500,
   sitemapsPerBatch: 6,
 });
 
@@ -85,6 +86,12 @@ export async function handleMessage(msg, env) {
     else next = null;
   } catch (e) {
     console.error('scan step failed', scanId, scan.phase, e?.stack || e);
+    if (isQuotaError(e)) {
+      // Cloudflare 免费额度当天用完：不算失败，额度恢复后由定时巡检自动接着跑
+      try { await env.DB.prepare(`UPDATE scans SET error=? WHERE id=?`).bind(QUOTA_NOTE, scanId).run(); } catch {}
+      msg.ack();
+      return;
+    }
     if (msg.attempts < 4) { msg.retry({ delaySeconds: 10 }); return; }
     await env.DB.prepare(`UPDATE scans SET status='failed', error=?, updated_at=? WHERE id=?`)
       .bind(`处理“${scan.phase}”这一步时出错：${String(e?.message || e).slice(0, 300)}`, now(), scanId).run();
@@ -94,11 +101,14 @@ export async function handleMessage(msg, env) {
   }
   if (!next && scan.phase === 'init') await startQueued(env);
   if (next) {
-    await env.DB.prepare(`UPDATE scans SET updated_at=? WHERE id=?`).bind(now(), scanId).run();
+    await env.DB.prepare(`UPDATE scans SET updated_at=?, error=NULL WHERE id=?`).bind(now(), scanId).run();
     await env.QUEUE.send({ scanId, chain }, next.delay ? { delaySeconds: next.delay } : undefined);
   }
   msg.ack();
 }
+
+const QUOTA_NOTE = '已暂停：Cloudflare 免费套餐今天的额度用完了，额度在新西兰时间下午 1 点（UTC 0 点）恢复后会自动接着检测。';
+const isQuotaError = e => /free tier daily|daily row (read|write) limit|exceeded.*(limit|quota)|Too many API requests|queue.*(quota|limit)/i.test(String(e?.message || e));
 
 const setPhase = (env, id, phase) => env.DB.prepare(`UPDATE scans SET phase=?, updated_at=? WHERE id=?`).bind(phase, now(), id);
 const info = scan => { try { return JSON.parse(scan.site_info || '{}'); } catch { return {}; } };
@@ -177,7 +187,10 @@ async function doInit(env, scan) {
 
   // 起始页
   const startUrl = isInternal(home.finalUrl, baseHost) && home.status < 300 ? home.finalUrl : scan.start_url;
-  await env.DB.prepare(`INSERT OR IGNORE INTO urls (scan_id, url, kind, depth, from_url) VALUES (?, ?, 'internal', 0, NULL)`).bind(scan.id, startUrl).run();
+  await env.DB.batch([
+    env.DB.prepare(`INSERT OR IGNORE INTO urls (scan_id, url, kind, depth, from_url) VALUES (?, ?, 'internal', 0, NULL)`).bind(scan.id, startUrl),
+    env.DB.prepare(`UPDATE scans SET pages_found=1, pages_done=0, ext_found=0, ext_done=0 WHERE id=?`).bind(scan.id),
+  ]);
   si.startUrl = startUrl;
 
   await env.DB.batch([saveInfo(env, scan.id, si), setPhase(env, scan.id, 'sitemap')]);
@@ -262,10 +275,12 @@ async function addUrls(env, scan, urls, { inSitemap, depth, from }, si) {
     }
   }
   const fresh = uniq.filter(u => !known.has(u));
+  let added = 0;
   if (fresh.length) {
     const robots = parseRobots(si.robots?.text || '');
-    const cnt = await env.DB.prepare(`SELECT COUNT(*) n FROM urls WHERE scan_id=? AND kind='internal' AND state!='skipped'`).bind(scan.id).first();
-    let room = Math.max(0, scan.max_pages - cnt.n);
+    // 用计数器而不是 COUNT(*)，大网站上能省下大量数据库读取
+    const cur = await env.DB.prepare(`SELECT pages_found FROM scans WHERE id=?`).bind(scan.id).first();
+    let room = Math.max(0, scan.max_pages - (cur?.pages_found || 0));
     const rows = [];
     for (const u of fresh) {
       let state = 'pending', reason = null;
@@ -276,10 +291,15 @@ async function addUrls(env, scan, urls, { inSitemap, depth, from }, si) {
       else room--;
       rows.push([scan.id, u, 'internal', state, reason, depth, inSitemap ? 1 : 0, from]);
     }
-    for (let i = 0; i < rows.length; i += 12) {
-      const part = rows.slice(i, i + 12);
-      stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO urls (scan_id, url, kind, state, skip_reason, depth, in_sitemap, from_url) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?)').join(',')}`).bind(...part.flat()));
+    const pend = rows.filter(r => r[3] === 'pending'), skip = rows.filter(r => r[3] !== 'pending');
+    const ins = list => { for (let i = 0; i < list.length; i += 12) { const part = list.slice(i, i + 12); stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO urls (scan_id, url, kind, state, skip_reason, depth, in_sitemap, from_url) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?)').join(',')}`).bind(...part.flat())); } };
+    const firstPend = stmts.length; ins(pend); const endPend = stmts.length; ins(skip);
+    if (stmts.length) {
+      const res = await env.DB.batch(stmts);
+      for (let i = firstPend; i < endPend; i++) added += res[i].meta.changes || 0;
     }
+    if (added) await env.DB.prepare(`UPDATE scans SET pages_found=pages_found+? WHERE id=?`).bind(added, scan.id).run();
+    return;
   }
   if (stmts.length) await env.DB.batch(stmts);
 }
@@ -287,24 +307,37 @@ async function addUrls(env, scan, urls, { inSitemap, depth, from }, si) {
 async function addExternal(env, scan, urls, from) {
   const uniq = [...new Set(urls)];
   if (!uniq.length) return;
-  const cnt = await env.DB.prepare(`SELECT COUNT(*) n FROM urls WHERE scan_id=? AND kind='external'`).bind(scan.id).first();
-  if (cnt.n >= cfg(env).extCap) return;
+  const cur = await env.DB.prepare(`SELECT ext_found FROM scans WHERE id=?`).bind(scan.id).first();
+  const cap = scan.max_pages >= 100000 ? cfg(env).ownExtCap : cfg(env).extCap;
+  const room = cap - (cur?.ext_found || 0);
+  if (room <= 0) return;
+  const list = uniq.slice(0, room);
   const stmts = [];
-  for (let i = 0; i < uniq.length; i += 25) {
-    const part = uniq.slice(i, i + 25);
+  for (let i = 0; i < list.length; i += 25) {
+    const part = list.slice(i, i + 25);
     stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO urls (scan_id, url, kind, from_url) VALUES ${part.map(() => "(?,?,'external',?)").join(',')}`).bind(...part.flatMap(u => [scan.id, u, from])));
   }
-  await env.DB.batch(stmts);
+  const res = await env.DB.batch(stmts);
+  const added = res.reduce((a, r) => a + (r.meta.changes || 0), 0);
+  if (added) await env.DB.prepare(`UPDATE scans SET ext_found=ext_found+? WHERE id=?`).bind(added, scan.id).run();
 }
 
 // ---------- 第 3 步：一批一批爬站内页面 ----------
 async function claim(env, scanId, kind, n) {
   const t = now();
-  const { results } = await env.DB.prepare(
+  let { results } = await env.DB.prepare(
     `UPDATE urls SET state='working', lease=?, attempts=attempts+1
-     WHERE id IN (SELECT id FROM urls WHERE scan_id=? AND kind=? AND (state='pending' OR (state='working' AND lease<?)) ORDER BY depth, id LIMIT ?)
+     WHERE id IN (SELECT id FROM urls WHERE scan_id=? AND kind=? AND state='pending' ORDER BY depth, id LIMIT ?)
      RETURNING id, url, depth, attempts, in_sitemap`
-  ).bind(t, scanId, kind, t - 180_000, n).all();
+  ).bind(t, scanId, kind, n).all();
+  if (!results.length) {
+    // 没有待处理的了，再看看有没有处理到一半被中断的
+    ({ results } = await env.DB.prepare(
+      `UPDATE urls SET state='working', lease=?, attempts=attempts+1
+       WHERE id IN (SELECT id FROM urls WHERE scan_id=? AND kind=? AND state='working' AND lease<? LIMIT ?)
+       RETURNING id, url, depth, attempts, in_sitemap`
+    ).bind(t, scanId, kind, t - 180_000, n).all());
+  }
   return results;
 }
 
@@ -319,11 +352,12 @@ async function doCrawl(env, scan, n) {
     return { delay: 0 };
   }
 
-  let backoff = false;
+  let backoff = false, doneCount = 0;
   const one = async it => {
     if (backoff) { await env.DB.prepare(`UPDATE urls SET state='pending', attempts=attempts-1 WHERE id=?`).bind(it.id).run(); return; }
     if (it.attempts > 4) {
       await env.DB.prepare(`UPDATE urls SET state='done', status=0, error=? WHERE id=?`).bind('多次处理都没完成（页面可能太大或太慢）', it.id).run();
+      doneCount++;
       return;
     }
     const isAsset = ASSET_RE.test(new URL(it.url).pathname);
@@ -359,6 +393,7 @@ async function doCrawl(env, scan, n) {
     }
     const cols = Object.keys(upd);
     await env.DB.prepare(`UPDATE urls SET state='done', ${cols.map(c => `${c}=?`).join(', ')} WHERE id=?`).bind(...cols.map(c => upd[c] ?? null), it.id).run();
+    doneCount++;
 
     // 跳转了：把跳转后的站内地址也加进来检查（它会单独被解析）
     if (r.chain.length && r.status < 400 && isInternal(r.finalUrl, baseHost) && !r.loop) {
@@ -375,11 +410,8 @@ async function doCrawl(env, scan, n) {
   const queue = [...items];
   await Promise.all([0, 1].map(async () => { while (queue.length) await one(queue.shift()); }));
 
-  const c = await env.DB.prepare(
-    `SELECT SUM(CASE WHEN state!='skipped' THEN 1 ELSE 0 END) found, SUM(CASE WHEN state='done' THEN 1 ELSE 0 END) done
-     FROM urls WHERE scan_id=? AND kind='internal'`).bind(scan.id).first();
   await env.DB.batch([
-    env.DB.prepare(`UPDATE scans SET pages_found=?, pages_done=? WHERE id=?`).bind(c.found || 0, c.done || 0, scan.id),
+    env.DB.prepare(`UPDATE scans SET pages_done=pages_done+? WHERE id=?`).bind(doneCount, scan.id),
     saveInfo(env, scan.id, si),
   ]);
   return { delay: backoff ? 30 : 0 };
@@ -409,15 +441,16 @@ async function doExternal(env, scan) {
     return { delay: 0 };
   }
   const stmts = [];
+  let done = 0;
   await Promise.all(items.map(async it => {
     let r;
     try { r = await checkExternal(it.url, env); }
     catch { stmts.push(env.DB.prepare(`UPDATE urls SET state='pending' WHERE id=?`).bind(it.id)); return; }
+    done++;
     stmts.push(env.DB.prepare(`UPDATE urls SET state='done', status=?, final_url=?, redirects=?, ms=?, error=? WHERE id=?`)
       .bind(r.status, r.finalUrl, r.chain.length, r.ms, r.error || null, it.id));
   }));
-  const c = await env.DB.prepare(`SELECT COUNT(*) found, SUM(CASE WHEN state='done' THEN 1 ELSE 0 END) done FROM urls WHERE scan_id=? AND kind='external'`).bind(scan.id).first();
-  stmts.push(env.DB.prepare(`UPDATE scans SET ext_found=?, ext_done=? WHERE id=?`).bind(c.found || 0, (c.done || 0) + stmts.length, scan.id));
+  stmts.push(env.DB.prepare(`UPDATE scans SET ext_done=ext_done+? WHERE id=?`).bind(done, scan.id));
   await env.DB.batch(stmts);
   return { delay: 0 };
 }

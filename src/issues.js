@@ -96,7 +96,7 @@ export async function finalizeScan(env, scan) {
   if (wc.status >= 200 && wc.status < 300 && !wc.redirects && bareHost(wc.host) === bareHost(baseHost) && new URL(wc.finalUrl).hostname !== baseHost) {
     add('www_duplicate', `https://${wc.host}/`, `https://${wc.host}/ 直接返回 ${wc.status}，没有跳到 https://${baseHost}/`);
   }
-  if (si.overLimit) add('limit_reached', null, `本次上限 ${scan.max_pages} 个网址，另有至少 ${si.overLimit} 个网址没有检查`);
+  if (si.overLimit) add('limit_reached', null, `本次上限 ${scan.max_pages} 个网址，达到上限后新发现的网址没有检查`);
   const robotsSkipped = rows.filter(r => r.skip_reason === 'robots');
   for (const r of robotsSkipped.slice(0, 50)) add('robots_skipped', r.url, null, r.from_url ? [r.from_url] : null);
 
@@ -172,14 +172,16 @@ export async function finalizeScan(env, scan) {
   }
 
   // ---- 站内链接指向会跳转的地址（只算真的有页面链接它的） ----
+  // 反查要扫描所有页面的链接清单，按页面数控制次数，避免大网站用光数据库读取额度
   let lookups = 0;
+  const budget = Math.max(20, Math.min(300, Math.floor(1_500_000 / Math.max(1, html.length))));
   const linkers = async target => {
     lookups++;
     const { results } = await env.DB.prepare(
       `SELECT url FROM urls WHERE scan_id=? AND is_html=1 AND instr(links, ?) > 0 LIMIT 5`).bind(scan.id, JSON.stringify(target)).all();
     return results.map(x => x.url);
   };
-  for (const r of redirectTargets.slice(0, 100)) {
+  for (const r of redirectTargets.slice(0, Math.floor(budget / 3))) {
     const src = await linkers(r.url);
     if (src.length) issues[add('internal_link_redirect', r.url, `跳到 ${r.final_url}`) - 1].sources = src;
   }
@@ -189,7 +191,7 @@ export async function finalizeScan(env, scan) {
   needSources.sort((a, b) => priority[issues[a[0] - 1].sev] - priority[issues[b[0] - 1].sev]);
   for (const [n, target] of needSources) {
     const iss = issues[n - 1];
-    if (lookups < 300) {
+    if (lookups < budget) {
       iss.sources = await linkers(target);
       if (!iss.sources.length) {
         const r = byUrl.get(target);
@@ -231,6 +233,4 @@ export async function finalizeScan(env, scan) {
     .bind(JSON.stringify(summary), now(), now(), pages.length, scan.id));
   for (let i = 0; i < stmts.length; i += 40) await env.DB.batch(stmts.slice(i, i + 40));
 
-  // 释放空间：链接清单只用于反查，完成后清空
-  await env.DB.prepare(`UPDATE urls SET links=NULL WHERE scan_id=?`).bind(scan.id).run();
 }
