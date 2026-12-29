@@ -63,7 +63,7 @@ const SOFT404_RE = /(\b404\b|page not found|not be found|doesn['’]t exist|does
 export async function parseHtml(res, pageUrl, host) {
   const d = {
     title: '', description: null, h1Count: 0, h1: '', canonical: null, robotsMeta: '', base: null,
-    links: new Set(), deadButtons: 0, deadSamples: [], imgTotal: 0, imgNoAlt: 0, mixed: new Set(), httpLinks: 0,
+    links: new Set(), trackingLinks: 0, deadButtons: 0, deadSamples: [], imgTotal: 0, imgNoAlt: 0, mixed: new Set(), httpLinks: 0,
   };
   const isHttps = pageUrl.startsWith('https:');
   let inTitle = false, h1Text = '', h1Done = false, deadText = null;
@@ -104,8 +104,10 @@ export async function parseHtml(res, pageUrl, host) {
           if (d.deadSamples.length < 6) { deadText = ''; e.onEndTag(() => { const s = deadText.replace(/\s+/g, ' ').trim(); if (s && !d.deadSamples.includes(s)) d.deadSamples.push(s.slice(0, 60)); deadText = null; }); }
           return;
         }
-        const u = normalizeLink(href, linkBase());
+        let tracked = false;
+        const u = normalizeLink(href, linkBase(), () => { tracked = true; });
         if (!u) return;
+        if (tracked && isInternal(u, host)) d.trackingLinks++;
         if (d.links.size < 500) d.links.add(u);
         if (isHttps && u.startsWith('http://') && isInternal(u, host)) d.httpLinks++;
       },

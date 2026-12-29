@@ -386,7 +386,7 @@ async function doCrawl(env, scan, n) {
         canonical: page.canonical, noindex: page.noindex || /noindex|none/.test(xr) ? 1 : 0, soft404: page.soft404 ? 1 : 0,
         links: JSON.stringify([...page.links]), dead_buttons: page.deadButtons, dead_samples: JSON.stringify(page.deadSamples),
         img_total: page.imgTotal, img_no_alt: page.imgNoAlt, mixed: page.mixed.size ? JSON.stringify([...page.mixed].slice(0, 20)) : null,
-        http_links: page.httpLinks,
+        http_links: page.httpLinks, tracking_links: page.trackingLinks,
       });
     } else {
       try { r.res?.body?.cancel(); } catch {}

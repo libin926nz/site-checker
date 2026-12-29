@@ -47,6 +47,7 @@ export const CATALOG = {
   not_in_sitemap:      ['notice', '能收录的页面没放进 sitemap', '这些页面正常、可收录，但 sitemap 里没有。'],
   internal_link_redirect:['notice', '站内链接指向会跳转的地址', '链接到旧地址再跳转到新地址，浪费一次请求。把链接直接改成最终地址。'],
   external_unsure:     ['notice', '外部链接无法自动确认', '对方网站拒绝了自动检查（403/429/999 等，常见于 LinkedIn、Facebook）。一般是正常的，需要时人工点开看一下。'],
+  tracking_links:      ['notice', '站内链接带着广告跟踪参数', '页面上的站内链接带着 gad_source、utm_、gclid 等参数，常见原因是缓存插件把广告访客看到的页面缓存了。会打乱 GA4 和广告的来源统计，也会产生重复网址。清一下缓存，并让缓存插件忽略这些参数。'],
   http_internal_links: ['notice', '站内链接写成了 http://', '链接会先跳转到 https，建议直接写 https。'],
   img_alt:             ['notice', '图片缺少 alt 文字', 'alt 文字帮助图片搜索和无障碍访问。'],
   slow:                ['notice', '服务器响应慢（超过 3 秒）', '从检测工具到网站服务器的响应时间超过 3 秒（不是完整的页面加载速度）。'],
@@ -63,7 +64,7 @@ export async function finalizeScan(env, scan) {
   const baseHost = new URL(si.base || scan.start_url).hostname;
   const { results: rows } = await env.DB.prepare(
     `SELECT id, url, kind, state, skip_reason, status, final_url, redirects, error, is_html, title, description, h1_count, canonical,
-            noindex, soft404, in_sitemap, dead_buttons, dead_samples, img_total, img_no_alt, mixed, http_links, ms, from_url
+            noindex, soft404, in_sitemap, dead_buttons, tracking_links, dead_samples, img_total, img_no_alt, mixed, http_links, ms, from_url
      FROM urls WHERE scan_id=?`).bind(scan.id).all();
 
   const issues = [];
@@ -155,6 +156,7 @@ export async function finalizeScan(env, scan) {
     }
     if (r.mixed) { let m = []; try { m = JSON.parse(r.mixed); } catch {} add('mixed_content', r.url, m.slice(0, 3).join('、') + (m.length > 3 ? ` 等 ${m.length} 个` : '')); }
     if (r.http_links) add('http_internal_links', r.url, `${r.http_links} 个`);
+    if (r.tracking_links) add('tracking_links', r.url, `${r.tracking_links} 个链接`);
     if (r.img_no_alt) add('img_alt', r.url, `${r.img_no_alt}/${r.img_total} 张图片没有 alt`);
     if (r.ms > SLOW_MS) add('slow', r.url, `${(r.ms / 1000).toFixed(1)} 秒`);
     if (sm.found?.length && indexable && !r.in_sitemap && !r.soft404) add('not_in_sitemap', r.url);

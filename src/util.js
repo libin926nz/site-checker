@@ -30,8 +30,17 @@ export function isInternal(url, host) {
   try { return bareHost(new URL(url).hostname) === bareHost(host); } catch { return false; }
 }
 
+// 广告和统计用的跟踪参数：去掉后再比较，避免同一页面被当成很多个
+const TRACKING = /^(utm_[a-z]+|gad_[a-z]+|gclid|gbraid|wbraid|fbclid|msclkid|srsltid|_gl|_ga|mc_cid|mc_eid|yclid|ttclid|li_fat_id)$/i;
+export function stripTracking(u) {
+  let hit = false;
+  for (const k of [...u.searchParams.keys()]) if (TRACKING.test(k)) { u.searchParams.delete(k); hit = true; }
+  if (hit && ![...u.searchParams.keys()].length) u.search = '';
+  return hit;
+}
+
 // 解析页面上的 href，返回规范化后的绝对网址；不是 http(s) 的返回 null
-export function normalizeLink(href, base) {
+export function normalizeLink(href, base, onTracking) {
   if (href == null) return null;
   const h = String(href).trim();
   if (!h || h.startsWith('#')) return null;
@@ -42,6 +51,7 @@ export function normalizeLink(href, base) {
   u.hash = '';
   u.hostname = u.hostname.toLowerCase();
   if ((u.protocol === 'https:' && u.port === '443') || (u.protocol === 'http:' && u.port === '80')) u.port = '';
+  if (u.search && stripTracking(u) && onTracking) onTracking();
   return u.toString();
 }
 

@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS urls (
   img_no_alt    INTEGER,
   mixed         TEXT,                     -- JSON：HTTPS 页面里引用的 http:// 资源
   http_links    INTEGER,                  -- 站内链接写成 http:// 的数量
+  tracking_links INTEGER,                 -- 站内链接带广告跟踪参数的数量
   UNIQUE(scan_id, url)
 );
 CREATE INDEX IF NOT EXISTS urls_queue ON urls(scan_id, kind, state, depth, id);
