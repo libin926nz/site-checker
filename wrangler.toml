@@ -1,0 +1,36 @@
+name = "site-checker"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+PUBLIC_URL = "https://site-checker.libin926nz.workers.dev"
+# 公司自己的网站，总览页会列出它们最新一次的检测结果
+OWN_SITES = "xihamontessori.com,westshorefurniture.com,xihakidz.com,xiairworld.com,millionpack.com,winningkidz.com,westshoregroups.com,kidmontessori.com,childcarefurniture.co.nz,childcarefurniture.au"
+# 每一步处理多少个（免费套餐每次运行最多 50 个外部请求，所以批量小一点）
+PAGES_PER_BATCH = "3"
+EXT_PER_BATCH = "5"
+EXTERNAL_CAP = "300"
+MAX_RUNNING = "2"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "site-checker"
+database_id = "1a246eb6-cae9-4c4b-8d3f-32f06d394a45"
+
+[[queues.producers]]
+binding = "QUEUE"
+queue = "site-checker-crawl"
+
+[[queues.consumers]]
+queue = "site-checker-crawl"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 5
+
+# 每 2 分钟巡检一次：接上中断的检测、开始排队中的检测
+[triggers]
+crons = ["*/2 * * * *"]
+
+[observability]
+enabled = true

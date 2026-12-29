@@ -1,0 +1,410 @@
+// 检测流程：init（robots、sitemap、基础检查）→ sitemap → crawl（爬站内页面）→ external（查外部链接）→ finalize（汇总问题）
+// 每一步处理一小批，然后给队列发下一条消息继续，避免单次运行超时或超过子请求上限。
+import { fetchFollow, parseHtml } from './fetcher.js';
+import { now, parseRobots, robotsAllowed, UA_TOKEN, isInternal, unsafeReason, ASSET_RE, bareHost } from './util.js';
+import { finalizeScan } from './issues.js';
+
+const cfg = env => ({
+  pages: Number(env.PAGES_PER_BATCH || 3),
+  ext: Number(env.EXT_PER_BATCH || 5),
+  extCap: Number(env.EXTERNAL_CAP || 300),
+  sitemapsPerBatch: 6,
+});
+
+const newChain = () => crypto.randomUUID().slice(0, 12);
+
+// ---------- 开始 / 继续 ----------
+const maxRunning = env => Number(env.MAX_RUNNING || 2);
+
+// 新建检测：同一网站已有进行中的就直接返回那个；同时进行的检测超过上限就排队
+export async function createScan(env, startUrl, maxPages) {
+  const host = startUrl.hostname.toLowerCase();
+  const existing = await env.DB.prepare(`SELECT id FROM scans WHERE host=? AND status IN ('queued','running') ORDER BY id DESC LIMIT 1`).bind(host).first();
+  if (existing) return existing.id;
+  const t = now();
+  const r = await env.DB.prepare(
+    `INSERT INTO scans (host, start_url, status, phase, max_pages, created_at, updated_at)
+     VALUES (?, ?, 'queued', 'init', ?, ?, ?) RETURNING id`
+  ).bind(host, startUrl.toString(), maxPages, t, t).first();
+  await startQueued(env);
+  return r.id;
+}
+
+// 有空位就开始排队中的检测（按先后顺序）
+export async function startQueued(env) {
+  const running = await env.DB.prepare(`SELECT COUNT(*) n FROM scans WHERE status='running'`).first();
+  let room = maxRunning(env) - running.n;
+  if (room <= 0) return;
+  const { results } = await env.DB.prepare(`SELECT id FROM scans WHERE status='queued' ORDER BY id LIMIT ?`).bind(room).all();
+  for (const s of results) {
+    const chain = newChain();
+    const t = now();
+    const u = await env.DB.prepare(`UPDATE scans SET status='running', chain=?, started_at=?, updated_at=? WHERE id=? AND status='queued'`).bind(chain, t, t, s.id).run();
+    if (u.meta.changes) await env.QUEUE.send({ scanId: s.id, chain });
+  }
+}
+
+// 处理链断了（比如超时被系统杀掉）时重新接上；由定时任务和进度查询触发
+export async function kickIfStale(env, scan, staleMs = 150_000) {
+  if (!scan || scan.status !== 'running') return false;
+  if (now() - (scan.updated_at || 0) < staleMs) return false;
+  const chain = newChain();
+  const r = await env.DB.prepare(`UPDATE scans SET chain=?, updated_at=? WHERE id=? AND status='running' AND updated_at=?`)
+    .bind(chain, now(), scan.id, scan.updated_at).run();
+  if (!r.meta.changes) return false;
+  await env.QUEUE.send({ scanId: scan.id, chain });
+  return true;
+}
+
+export async function watchdog(env) {
+  const { results } = await env.DB.prepare(`SELECT * FROM scans WHERE status='running'`).all();
+  for (const s of results) {
+    // 超过 3 小时还没完成的，判为失败
+    if (now() - (s.started_at || s.created_at) > 3 * 3600_000) {
+      await env.DB.prepare(`UPDATE scans SET status='failed', error=? WHERE id=?`).bind('检测超过 3 小时没完成，已停止', s.id).run();
+      continue;
+    }
+    await kickIfStale(env, s);
+  }
+  await startQueued(env);
+}
+
+// ---------- 队列消费者 ----------
+export async function handleMessage(msg, env) {
+  const { scanId, chain } = msg.body || {};
+  const scan = await env.DB.prepare(`SELECT * FROM scans WHERE id=?`).bind(scanId).first();
+  if (!scan || scan.status !== 'running' || scan.chain !== chain) { msg.ack(); return; }
+
+  let next; // 下一步要不要继续，以及延迟几秒
+  try {
+    if (scan.phase === 'init') next = await doInit(env, scan);
+    else if (scan.phase === 'sitemap') next = await doSitemaps(env, scan);
+    else if (scan.phase === 'crawl') next = await doCrawl(env, scan, msg.attempts > 1 ? 1 : cfg(env).pages);
+    else if (scan.phase === 'external') next = await doExternal(env, scan);
+    else if (scan.phase === 'finalize') { await finalizeScan(env, scan); next = null; await startQueued(env); }
+    else next = null;
+  } catch (e) {
+    console.error('scan step failed', scanId, scan.phase, e?.stack || e);
+    if (msg.attempts < 4) { msg.retry({ delaySeconds: 10 }); return; }
+    await env.DB.prepare(`UPDATE scans SET status='failed', error=?, updated_at=? WHERE id=?`)
+      .bind(`处理“${scan.phase}”这一步时出错：${String(e?.message || e).slice(0, 300)}`, now(), scanId).run();
+    await startQueued(env);
+    msg.ack();
+    return;
+  }
+  if (!next && scan.phase === 'init') await startQueued(env);
+  if (next) {
+    await env.DB.prepare(`UPDATE scans SET updated_at=? WHERE id=?`).bind(now(), scanId).run();
+    await env.QUEUE.send({ scanId, chain }, next.delay ? { delaySeconds: next.delay } : undefined);
+  }
+  msg.ack();
+}
+
+const setPhase = (env, id, phase) => env.DB.prepare(`UPDATE scans SET phase=?, updated_at=? WHERE id=?`).bind(phase, now(), id);
+const info = scan => { try { return JSON.parse(scan.site_info || '{}'); } catch { return {}; } };
+const saveInfo = (env, id, si) => env.DB.prepare(`UPDATE scans SET site_info=? WHERE id=?`).bind(JSON.stringify(si), id);
+
+// ---------- 第 1 步：robots、sitemap 入口、软 404、http/https、www ----------
+async function doInit(env, scan) {
+  const start = new URL(scan.start_url);
+  const origin = start.origin;
+  const si = { origin, checkedAt: now() };
+
+  // 首页能不能打开（以及跳到哪里）
+  const home = await fetchFollow(scan.start_url, env);
+  try { home.res?.body?.cancel(); } catch {}
+  si.home = { status: home.status, finalUrl: home.finalUrl, error: home.error || null, redirects: home.chain.length };
+  let base = origin;
+  if (home.status >= 200 && home.status < 300 && isInternal(home.finalUrl, start.hostname)) base = new URL(home.finalUrl).origin;
+  si.base = base;
+
+  // robots.txt
+  const rb = await fetchFollow(base + '/robots.txt', env, { accept: 'text/plain,*/*' });
+  let robotsText = '';
+  if (rb.status === 200 && rb.res) {
+    const ct = rb.res.headers.get('content-type') || '';
+    robotsText = (await rb.res.text()).slice(0, 50_000);
+    if (/text\/html/i.test(ct) && /<html/i.test(robotsText)) { si.robotsIsHtml = true; robotsText = ''; }
+  } else { try { rb.res?.body?.cancel(); } catch {} }
+  si.robots = { status: rb.status, text: robotsText, error: rb.error || null };
+  const robots = parseRobots(robotsText);
+  si.robots.sitemaps = robots.sitemaps;
+  si.robots.blocksGoogle = !robotsAllowed(robots, 'Googlebot', base + '/');
+  si.robots.blocksUs = !robotsAllowed(robots, UA_TOKEN, scan.start_url);
+
+  // 不存在的网址会不会返回 404
+  const probeUrl = `${base}/site-checker-404-test-${Math.random().toString(36).slice(2, 10)}/`;
+  const probe = await fetchFollow(probeUrl, env);
+  try { probe.res?.body?.cancel(); } catch {}
+  si.probe404 = { url: probeUrl, status: probe.status, finalUrl: probe.finalUrl, redirects: probe.chain.length, error: probe.error || null };
+
+  // http:// 有没有跳到 https://
+  const httpRes = await fetchFollow(`http://${new URL(base).host}/`, env);
+  try { httpRes.res?.body?.cancel(); } catch {}
+  si.httpCheck = { status: httpRes.status, finalUrl: httpRes.finalUrl, error: httpRes.error || null };
+
+  // www 和不带 www 是否统一到一个地址
+  const baseHost = new URL(base).hostname;
+  const altHost = baseHost.startsWith('www.') ? baseHost.slice(4) : 'www.' + baseHost;
+  const alt = await fetchFollow(`https://${altHost}/`, env);
+  try { alt.res?.body?.cancel(); } catch {}
+  si.wwwCheck = { host: altHost, status: alt.status, finalUrl: alt.finalUrl, redirects: alt.chain.length, error: alt.error || null };
+
+  // 首页本身打不开，或者 robots 不让我们抓：直接结束
+  if (home.status === 0 || home.status >= 400) {
+    await saveInfo(env, scan.id, si).run();
+    const why = home.status === 0 ? home.error : `首页返回 ${home.status}` + (home.status === 403 || home.status === 429 ? '（网站可能拦截了检测工具）' : '');
+    await env.DB.prepare(`UPDATE scans SET status='failed', phase='done', error=?, finished_at=?, updated_at=? WHERE id=?`)
+      .bind(`首页打不开：${why}`, now(), now(), scan.id).run();
+    return null;
+  }
+  if (si.robots.blocksUs) {
+    await saveInfo(env, scan.id, si).run();
+    await env.DB.prepare(`UPDATE scans SET status='failed', phase='done', error=?, finished_at=?, updated_at=? WHERE id=?`)
+      .bind('这个网站的 robots.txt 不允许检测工具抓取，按规则没有继续。', now(), now(), scan.id).run();
+    return null;
+  }
+
+  // sitemap 入口：robots 里写了就用它，没写就试常见位置
+  let candidates = robots.sitemaps.filter(s => { try { return isInternal(s, baseHost); } catch { return false; } });
+  si.sitemapDeclared = candidates.length > 0;
+  if (!candidates.length) candidates = [base + '/sitemap.xml', base + '/sitemap_index.xml', base + '/wp-sitemap.xml', base + '/sitemap-index.xml'];
+  si.sitemap = { tried: [], found: [], errors: [], urlCount: 0, outsideHost: 0, overLimit: 0, queue: [] };
+  si.sitemap.queue = si.sitemapDeclared ? candidates.slice(0, 10) : [];
+  si.sitemap.guess = si.sitemapDeclared ? [] : candidates;
+
+  // 起始页
+  const startUrl = isInternal(home.finalUrl, baseHost) && home.status < 300 ? home.finalUrl : scan.start_url;
+  await env.DB.prepare(`INSERT OR IGNORE INTO urls (scan_id, url, kind, depth, from_url) VALUES (?, ?, 'internal', 0, NULL)`).bind(scan.id, startUrl).run();
+  si.startUrl = startUrl;
+
+  await env.DB.batch([saveInfo(env, scan.id, si), setPhase(env, scan.id, 'sitemap')]);
+  return { delay: 0 };
+}
+
+// ---------- 第 2 步：读 sitemap（支持 sitemap 索引） ----------
+function locs(xml) {
+  const out = [];
+  const re = /<loc>\s*(?:<!\[CDATA\[)?\s*([^<\]]+?)\s*(?:\]\]>)?\s*<\/loc>/gi;
+  let m;
+  while ((m = re.exec(xml))) out.push(m[1].replace(/&amp;/g, '&').trim());
+  return out;
+}
+
+async function doSitemaps(env, scan) {
+  const si = info(scan);
+  const sm = si.sitemap;
+  const baseHost = new URL(si.base).hostname;
+
+  // 没在 robots 里声明：逐个试常见位置，找到一个就停
+  if (!sm.queue.length && sm.guess?.length && !sm.found.length) {
+    const g = sm.guess.shift();
+    sm.tried.push(g);
+    sm.queue.push(g);
+    sm.guessing = true;
+  }
+
+  const batch = sm.queue.splice(0, cfg(env).sitemapsPerBatch);
+  const newUrls = [];
+  for (const smUrl of batch) {
+    if (!sm.tried.includes(smUrl)) sm.tried.push(smUrl);
+    const r = await fetchFollow(smUrl, env, { accept: 'application/xml,text/xml,*/*' });
+    if (r.status !== 200 || !r.res) {
+      try { r.res?.body?.cancel(); } catch {}
+      if (!sm.guessing) sm.errors.push({ url: smUrl, status: r.status, error: r.error || null });
+      continue;
+    }
+    const xml = (await r.res.text()).slice(0, 8_000_000);
+    if (!/<(urlset|sitemapindex)[\s>]/i.test(xml)) {
+      if (!sm.guessing) sm.errors.push({ url: smUrl, status: r.status, error: '不是有效的 sitemap XML' });
+      continue;
+    }
+    sm.guessing = false; sm.guess = [];
+    sm.found.push({ url: smUrl, redirected: r.chain.length > 0, finalUrl: r.finalUrl });
+    const list = locs(xml);
+    if (/<sitemapindex[\s>]/i.test(xml)) {
+      for (const child of list) if (sm.found.length + sm.queue.length + sm.errors.length < 60 && !sm.tried.includes(child)) sm.queue.push(child);
+    } else {
+      for (const u of list) {
+        sm.urlCount++;
+        if (!isInternal(u, baseHost)) { sm.outsideHost++; continue; }
+        newUrls.push(u.replace(/#.*$/, ''));
+      }
+    }
+  }
+
+  if (newUrls.length) await addUrls(env, scan, newUrls, { inSitemap: true, depth: 1, from: null }, si);
+
+  const more = sm.queue.length > 0 || (sm.guess?.length && !sm.found.length);
+  if (!more) sm.guess = [];
+  await env.DB.batch([saveInfo(env, scan.id, si), ...(more ? [] : [setPhase(env, scan.id, 'crawl')])]);
+  return { delay: 0 };
+}
+
+// 记录新发现的站内网址（去重 + 页面上限）
+async function addUrls(env, scan, urls, { inSitemap, depth, from }, si) {
+  const uniq = [...new Set(urls)];
+  if (!uniq.length) return;
+  const known = new Set();
+  for (let i = 0; i < uniq.length; i += 90) {
+    const part = uniq.slice(i, i + 90);
+    const { results } = await env.DB.prepare(`SELECT url FROM urls WHERE scan_id=? AND url IN (${part.map(() => '?').join(',')})`).bind(scan.id, ...part).all();
+    for (const r of results) known.add(r.url);
+  }
+  const stmts = [];
+  if (inSitemap && known.size) {
+    const k = [...known];
+    for (let i = 0; i < k.length; i += 90) {
+      const part = k.slice(i, i + 90);
+      stmts.push(env.DB.prepare(`UPDATE urls SET in_sitemap=1 WHERE scan_id=? AND url IN (${part.map(() => '?').join(',')})`).bind(scan.id, ...part));
+    }
+  }
+  const fresh = uniq.filter(u => !known.has(u));
+  if (fresh.length) {
+    const robots = parseRobots(si.robots?.text || '');
+    const cnt = await env.DB.prepare(`SELECT COUNT(*) n FROM urls WHERE scan_id=? AND kind='internal' AND state!='skipped'`).bind(scan.id).first();
+    let room = Math.max(0, scan.max_pages - cnt.n);
+    const rows = [];
+    for (const u of fresh) {
+      let state = 'pending', reason = null;
+      const unsafe = unsafeReason(u);
+      if (unsafe) { state = 'skipped'; reason = 'unsafe'; }
+      else if (!robotsAllowed(robots, UA_TOKEN, u)) { state = 'skipped'; reason = 'robots'; }
+      else if (room <= 0) { si.overLimit = (si.overLimit || 0) + 1; continue; }
+      else room--;
+      rows.push([scan.id, u, 'internal', state, reason, depth, inSitemap ? 1 : 0, from]);
+    }
+    for (let i = 0; i < rows.length; i += 12) {
+      const part = rows.slice(i, i + 12);
+      stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO urls (scan_id, url, kind, state, skip_reason, depth, in_sitemap, from_url) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?)').join(',')}`).bind(...part.flat()));
+    }
+  }
+  if (stmts.length) await env.DB.batch(stmts);
+}
+
+async function addExternal(env, scan, urls, from) {
+  const uniq = [...new Set(urls)];
+  if (!uniq.length) return;
+  const cnt = await env.DB.prepare(`SELECT COUNT(*) n FROM urls WHERE scan_id=? AND kind='external'`).bind(scan.id).first();
+  if (cnt.n >= cfg(env).extCap) return;
+  const stmts = [];
+  for (let i = 0; i < uniq.length; i += 25) {
+    const part = uniq.slice(i, i + 25);
+    stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO urls (scan_id, url, kind, from_url) VALUES ${part.map(() => "(?,?,'external',?)").join(',')}`).bind(...part.flatMap(u => [scan.id, u, from])));
+  }
+  await env.DB.batch(stmts);
+}
+
+// ---------- 第 3 步：一批一批爬站内页面 ----------
+async function claim(env, scanId, kind, n) {
+  const t = now();
+  const { results } = await env.DB.prepare(
+    `UPDATE urls SET state='working', lease=?, attempts=attempts+1
+     WHERE id IN (SELECT id FROM urls WHERE scan_id=? AND kind=? AND (state='pending' OR (state='working' AND lease<?)) ORDER BY depth, id LIMIT ?)
+     RETURNING id, url, depth, attempts, in_sitemap`
+  ).bind(t, scanId, kind, t - 180_000, n).all();
+  return results;
+}
+
+async function doCrawl(env, scan, n) {
+  const si = info(scan);
+  const baseHost = new URL(si.base).hostname;
+  const items = await claim(env, scan.id, 'internal', n);
+  if (!items.length) {
+    const busy = await env.DB.prepare(`SELECT COUNT(*) n FROM urls WHERE scan_id=? AND kind='internal' AND state='working'`).bind(scan.id).first();
+    if (busy.n) return { delay: 30 };
+    await env.DB.batch([setPhase(env, scan.id, 'external'), saveInfo(env, scan.id, si)]);
+    return { delay: 0 };
+  }
+
+  for (const it of items) {
+    if (it.attempts > 3) {
+      await env.DB.prepare(`UPDATE urls SET state='done', status=0, error=? WHERE id=?`).bind('多次处理都没完成（页面可能太大或太慢）', it.id).run();
+      continue;
+    }
+    const isAsset = ASSET_RE.test(new URL(it.url).pathname);
+    const r = await fetchFollow(it.url, env);
+    const upd = {
+      status: r.status, final_url: r.finalUrl, redirects: r.chain.length,
+      chain: r.chain.length ? JSON.stringify([...r.chain, { url: r.finalUrl, status: r.status }]) : null,
+      ms: r.ms, error: r.error || null, ctype: r.res?.headers.get('content-type')?.slice(0, 80) || null,
+      is_html: 0, noindex: null,
+    };
+    let page = null;
+    const ct = upd.ctype || '';
+    if (r.res && r.status >= 200 && r.status < 300 && r.chain.length === 0 && !isAsset && /html/i.test(ct)) {
+      page = await parseHtml(r.res, r.finalUrl, baseHost);
+      const xr = (r.res.headers.get('x-robots-tag') || '').toLowerCase();
+      Object.assign(upd, {
+        is_html: 1, title: page.title, description: page.description, h1_count: page.h1Count, h1: page.h1,
+        canonical: page.canonical, noindex: page.noindex || /noindex|none/.test(xr) ? 1 : 0, soft404: page.soft404 ? 1 : 0,
+        links: JSON.stringify([...page.links]), dead_buttons: page.deadButtons, dead_samples: JSON.stringify(page.deadSamples),
+        img_total: page.imgTotal, img_no_alt: page.imgNoAlt, mixed: page.mixed.size ? JSON.stringify([...page.mixed].slice(0, 20)) : null,
+        http_links: page.httpLinks,
+      });
+    } else {
+      try { r.res?.body?.cancel(); } catch {}
+    }
+    const cols = Object.keys(upd);
+    await env.DB.prepare(`UPDATE urls SET state='done', ${cols.map(c => `${c}=?`).join(', ')} WHERE id=?`).bind(...cols.map(c => upd[c] ?? null), it.id).run();
+
+    // 跳转了：把跳转后的站内地址也加进来检查（它会单独被解析）
+    if (r.chain.length && r.status < 400 && isInternal(r.finalUrl, baseHost) && !r.loop) {
+      await addUrls(env, scan, [r.finalUrl], { inSitemap: false, depth: it.depth, from: it.url }, si);
+    }
+    if (page) {
+      const internal = [], external = [];
+      for (const l of page.links) (isInternal(l, baseHost) ? internal : external).push(l);
+      await addUrls(env, scan, internal, { inSitemap: false, depth: it.depth + 1, from: it.url }, si);
+      await addExternal(env, scan, external, it.url);
+    }
+  }
+
+  const c = await env.DB.prepare(
+    `SELECT SUM(CASE WHEN state!='skipped' THEN 1 ELSE 0 END) found, SUM(CASE WHEN state='done' THEN 1 ELSE 0 END) done
+     FROM urls WHERE scan_id=? AND kind='internal'`).bind(scan.id).first();
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE scans SET pages_found=?, pages_done=? WHERE id=?`).bind(c.found || 0, c.done || 0, scan.id),
+    saveInfo(env, scan.id, si),
+  ]);
+  return { delay: 0 };
+}
+
+// ---------- 第 4 步：查外部链接 ----------
+async function checkExternal(url, env) {
+  // 先用 HEAD，省流量；对方不支持 HEAD 再用 GET
+  let r = await fetchFollow(url, env, { method: 'HEAD' });
+  try { r.res?.body?.cancel(); } catch {}
+  if (r.status === 0 && /Too many subrequests/i.test(r.error || '')) throw new Error('subrequest limit');
+  if (r.status === 0 || r.status === 405 || r.status === 501 || r.status >= 400) {
+    const g = await fetchFollow(url, env);
+    try { g.res?.body?.cancel(); } catch {}
+    if (g.status === 0 && /Too many subrequests/i.test(g.error || '')) throw new Error('subrequest limit');
+    if (g.status !== 0 || r.status === 0) r = g;
+  }
+  return r;
+}
+
+async function doExternal(env, scan) {
+  const items = await claim(env, scan.id, 'external', cfg(env).ext);
+  if (!items.length) {
+    const busy = await env.DB.prepare(`SELECT COUNT(*) n FROM urls WHERE scan_id=? AND kind='external' AND state='working'`).bind(scan.id).first();
+    if (busy.n) return { delay: 30 };
+    await setPhase(env, scan.id, 'finalize').run();
+    return { delay: 0 };
+  }
+  const stmts = [];
+  await Promise.all(items.map(async it => {
+    let r;
+    try { r = await checkExternal(it.url, env); }
+    catch { stmts.push(env.DB.prepare(`UPDATE urls SET state='pending' WHERE id=?`).bind(it.id)); return; }
+    stmts.push(env.DB.prepare(`UPDATE urls SET state='done', status=?, final_url=?, redirects=?, ms=?, error=? WHERE id=?`)
+      .bind(r.status, r.finalUrl, r.chain.length, r.ms, r.error || null, it.id));
+  }));
+  const c = await env.DB.prepare(`SELECT COUNT(*) found, SUM(CASE WHEN state='done' THEN 1 ELSE 0 END) done FROM urls WHERE scan_id=? AND kind='external'`).bind(scan.id).first();
+  stmts.push(env.DB.prepare(`UPDATE scans SET ext_found=?, ext_done=? WHERE id=?`).bind(c.found || 0, (c.done || 0) + stmts.length, scan.id));
+  await env.DB.batch(stmts);
+  return { delay: 0 };
+}
+
+export { bareHost };
