@@ -348,7 +348,12 @@ async function doCrawl(env, scan, n) {
   if (!items.length) {
     const busy = await env.DB.prepare(`SELECT COUNT(*) n FROM urls WHERE scan_id=? AND kind='internal' AND state='working'`).bind(scan.id).first();
     if (busy.n) return { delay: 30 };
-    await env.DB.batch([setPhase(env, scan.id, 'external'), saveInfo(env, scan.id, si)]);
+    // 爬完了：用实际数量校正一次进度计数
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE scans SET pages_found=(SELECT COUNT(*) FROM urls WHERE scan_id=?1 AND kind='internal' AND (state!='skipped' OR skip_reason='crashed')),
+        pages_done=(SELECT COUNT(*) FROM urls WHERE scan_id=?1 AND kind='internal' AND state='done'),
+        ext_found=(SELECT COUNT(*) FROM urls WHERE scan_id=?1 AND kind='external') WHERE id=?1`).bind(scan.id),
+      setPhase(env, scan.id, 'external'), saveInfo(env, scan.id, si)]);
     return { delay: 0 };
   }
 
@@ -356,8 +361,8 @@ async function doCrawl(env, scan, n) {
   const one = async it => {
     if (backoff) { await env.DB.prepare(`UPDATE urls SET state='pending', attempts=attempts-1 WHERE id=?`).bind(it.id).run(); return; }
     if (it.attempts > 4) {
-      await env.DB.prepare(`UPDATE urls SET state='done', status=0, error=? WHERE id=?`).bind('多次处理都没完成（页面可能太大或太慢）', it.id).run();
-      doneCount++;
+      // 检测工具自己多次中断（不是网站的问题），记为“没检查到”，不当成打不开
+      await env.DB.prepare(`UPDATE urls SET state='skipped', skip_reason='crashed', error=? WHERE id=?`).bind('检测工具处理这个网址时多次中断，没有检查到', it.id).run();
       return;
     }
     const isAsset = ASSET_RE.test(new URL(it.url).pathname);

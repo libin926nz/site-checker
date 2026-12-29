@@ -53,6 +53,7 @@ export const CATALOG = {
   slow:                ['notice', '服务器响应慢（超过 3 秒）', '从检测工具到网站服务器的响应时间超过 3 秒（不是完整的页面加载速度）。'],
   robots_missing:      ['notice', '没有 robots.txt', '不是错误，但建议有一个 robots.txt 并写上 sitemap 地址。'],
   robots_no_sitemap:   ['notice', 'robots.txt 没写 sitemap 地址', '在 robots.txt 末尾加一行 Sitemap: https://域名/sitemap.xml。'],
+  not_checked:         ['notice', '没检查到的网址', '检测工具处理这些网址时多次中断（工具这边的问题，不代表网站有错），这次没有结果，下次检测会再试。'],
   robots_skipped:      ['notice', '被 robots.txt 屏蔽、没有检查的网址', '按 robots.txt 的规则，这些网址没有检查。确认是不是有意屏蔽。'],
   limit_reached:       ['notice', '达到页面上限，没有全部检查', '网站页面比本次设定的上限多，部分页面没有检查。'],
 };
@@ -100,6 +101,7 @@ export async function finalizeScan(env, scan) {
   if (si.overLimit) add('limit_reached', null, `本次上限 ${scan.max_pages} 个网址，达到上限后新发现的网址没有检查`);
   const robotsSkipped = rows.filter(r => r.skip_reason === 'robots');
   for (const r of robotsSkipped.slice(0, 50)) add('robots_skipped', r.url, null, r.from_url ? [r.from_url] : null);
+  for (const r of rows.filter(r => r.skip_reason === 'crashed')) add('not_checked', r.url, r.error);
 
   // ---- 站内网址 ----
   for (const r of pages) {

@@ -99,17 +99,22 @@ export async function parseHtml(res, pageUrl, host) {
     .on('a', {
       element(e) {
         const href = e.getAttribute('href');
-        if (isDeadHref(href)) {
-          d.deadButtons++;
-          if (d.deadSamples.length < 6) { deadText = ''; e.onEndTag(() => { const s = deadText.replace(/\s+/g, ' ').trim(); if (s && !d.deadSamples.includes(s)) d.deadSamples.push(s.slice(0, 60)); deadText = null; }); }
-          return;
-        }
+        if (isDeadHref(href)) { d.deadButtons++; return; }
         let tracked = false;
         const u = normalizeLink(href, linkBase(), () => { tracked = true; });
         if (!u) return;
         if (tracked && isInternal(u, host)) d.trackingLinks++;
         if (d.links.size < 500) d.links.add(u);
         if (isHttps && u.startsWith('http://') && isInternal(u, host)) d.httpLinks++;
+      },
+    })
+    // 只给“死按钮”收集文字样本，其他链接不挂文字处理，省 CPU（免费套餐每次只有 10 毫秒）
+    .on('a[href="#"], a[href=""], a[href^="javascript"], a[href^="JavaScript"], a[href="#!"], a[href="#0"]', {
+      element(e) {
+        if (d.deadSamples.length < 6 && isDeadHref(e.getAttribute('href'))) {
+          deadText = '';
+          e.onEndTag(() => { const s = (deadText || '').replace(/\s+/g, ' ').trim(); if (s && !d.deadSamples.includes(s)) d.deadSamples.push(s.slice(0, 60)); deadText = null; });
+        }
       },
       text(t) { if (deadText != null && deadText.length < 80) deadText += t.text; },
     })
