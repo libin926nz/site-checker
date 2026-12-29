@@ -67,6 +67,7 @@ ${ownSites.length ? `<form method="post" action="/scan-all" onsubmit="return con
 }
 
 function progressCell(s) {
+  if (s.error && (s.status === 'queued' || s.status === 'running')) return `<span class="warn small">${esc(s.error)}</span>`;
   if (s.status === 'queued') return '<span class="muted">排队中</span>';
   if (s.status !== 'running') return '';
   const pct = s.phase === 'crawl' && s.pages_found ? Math.round(100 * s.pages_done / s.pages_found) : s.phase === 'external' && s.ext_found ? Math.round(100 * s.ext_done / s.ext_found) : 0;
@@ -118,7 +119,7 @@ export function progressPage(s) {
 <p>状态：<b id="st">${STATUS[s.status]}</b> · <span id="ph">${PHASE[s.phase] || ''}</span></p>
 <div class="bar"><i id="bar" style="width:0"></i></div>
 <p class="small muted" id="cnt"></p>
-<p class="small muted">检测在服务器上进行，可以关掉这个页面，稍后在总览里看结果。</p></div>
+${s.error ? `<p class="warn">${esc(s.error)}</p>` : ''}<p class="small muted">检测在服务器上进行，可以关掉这个页面，稍后在总览里看结果。</p></div>
 <script>
 const P=${JSON.stringify(PHASE)};const S=${JSON.stringify(STATUS)};
 async function tick(){try{const r=await fetch('/api/scan/${s.id}');const d=await r.json();

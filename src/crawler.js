@@ -6,7 +6,7 @@ import { finalizeScan } from './issues.js';
 
 const cfg = env => ({
   pages: Number(env.PAGES_PER_BATCH || 3),
-  ext: Number(env.EXT_PER_BATCH || 5),
+  ext: Number(env.EXT_PER_BATCH || 10),
   extCap: Number(env.EXTERNAL_CAP || 300),
   ownExtCap: 1500,
   sitemapsPerBatch: 6,
@@ -65,9 +65,17 @@ export async function watchdog(env) {
       await env.DB.prepare(`UPDATE scans SET status='failed', error=? WHERE id=?`).bind('检测超过 3 小时没完成，已停止', s.id).run();
       continue;
     }
-    await kickIfStale(env, s);
+    try { await kickIfStale(env, s); }
+    catch (e) {
+      if (isQuotaError(e)) { await markPaused(env); return; }
+      console.error('kick failed', s.id, e?.message || e);
+    }
   }
-  await startQueued(env);
+  try { await startQueued(env); } catch (e) { if (isQuotaError(e)) await markPaused(env); else throw e; }
+}
+
+async function markPaused(env) {
+  await env.DB.prepare(`UPDATE scans SET error=? WHERE status IN ('running','queued')`).bind(QUOTA_NOTE).run();
 }
 
 // ---------- 队列消费者 ----------
@@ -102,13 +110,17 @@ export async function handleMessage(msg, env) {
   if (!next && scan.phase === 'init') await startQueued(env);
   if (next) {
     await env.DB.prepare(`UPDATE scans SET updated_at=?, error=NULL WHERE id=?`).bind(now(), scanId).run();
-    await env.QUEUE.send({ scanId, chain }, next.delay ? { delaySeconds: next.delay } : undefined);
+    try { await env.QUEUE.send({ scanId, chain }, next.delay ? { delaySeconds: next.delay } : undefined); }
+    catch (e) {
+      // 发不出下一条（多半是队列当天额度用完）：标记暂停，额度恢复后巡检会接上
+      if (isQuotaError(e)) await markPaused(env); else console.error('send failed', e?.message || e);
+    }
   }
   msg.ack();
 }
 
-const QUOTA_NOTE = '已暂停：Cloudflare 免费套餐今天的额度用完了，额度在新西兰时间下午 1 点（UTC 0 点）恢复后会自动接着检测。';
-const isQuotaError = e => /free tier daily|daily row (read|write) limit|exceeded.*(limit|quota)|Too many API requests|queue.*(quota|limit)/i.test(String(e?.message || e));
+export const QUOTA_NOTE = '已暂停：Cloudflare 免费套餐今天的额度用完了，额度在新西兰时间下午 1 点（UTC 0 点）恢复后会自动接着检测。';
+const isQuotaError = e => /free tier|daily row (read|write) limit|daily write operations limit|exceeded.*(limit|quota)|Too many API requests|queue.*(quota|limit)/i.test(String(e?.message || e));
 
 const setPhase = (env, id, phase) => env.DB.prepare(`UPDATE scans SET phase=?, updated_at=? WHERE id=?`).bind(phase, now(), id);
 const info = scan => { try { return JSON.parse(scan.site_info || '{}'); } catch { return {}; } };
