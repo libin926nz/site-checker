@@ -60,9 +60,10 @@ export async function kickIfStale(env, scan, staleMs = 150_000) {
 export async function watchdog(env) {
   const { results } = await env.DB.prepare(`SELECT * FROM scans WHERE status='running'`).all();
   for (const s of results) {
-    // 超过 3 小时还没完成的，判为失败
-    if (now() - (s.started_at || s.created_at) > 3 * 3600_000) {
-      await env.DB.prepare(`UPDATE scans SET status='failed', error=? WHERE id=?`).bind('检测超过 3 小时没完成，已停止', s.id).run();
+    // 只看“多久没有进展”，不看总时长：免费额度用完暂停的时间不算超时。
+    // 额度每天恢复一次，所以超过 30 小时一点进展都没有，才判为失败。
+    if (now() - (s.updated_at || s.started_at || s.created_at) > 30 * 3600_000) {
+      await env.DB.prepare(`UPDATE scans SET status='failed', error=? WHERE id=?`).bind('超过 30 小时没有任何进展，已停止', s.id).run();
       continue;
     }
     try { await kickIfStale(env, s); }
